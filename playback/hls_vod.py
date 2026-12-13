@@ -105,6 +105,7 @@ class HLSVodSession:
         self._last_request = time.monotonic()
 
         self._scheduler = None
+        self._t0 = time.monotonic()
 
     # ------------------------------------------------------------------
     # public
@@ -129,8 +130,10 @@ class HLSVodSession:
         self.server.add_source(self.session_id, self.source)
         self.server.add_session(self.session_id, self)
 
+        self._t0 = time.monotonic()
         print("[HLS] probing...")
         info = await ffprobe_json(self.server.source_url(self.session_id))
+        print(f"[HLS] probed in {time.monotonic() - self._t0:.1f}s")
 
         self.plan = await plan_playback(
             self.source.read_range,
@@ -140,6 +143,7 @@ class HLSVodSession:
             self.segment_target,
         )
 
+        print(f"[HLS] planned in {time.monotonic() - self._t0:.1f}s total")
         print(
             f"[HLS] strategy={self.plan.strategy}: "
             f"{len(self.plan.segments)} segments, "
@@ -188,10 +192,21 @@ class HLSVodSession:
 
         self.hint(n)
 
+        waited_from = time.monotonic()
+        restarts = self._job_counter
+
         try:
             await asyncio.wait_for(self._events[n].wait(), timeout)
         except asyncio.TimeoutError:
+            print(f"[HLS] segment {n}: gave up after {timeout}s")
             return None
+
+        waited = time.monotonic() - waited_from
+        if waited > 0.5:                      # only log the slow ones (seeks)
+            print(
+                f"[HLS] segment {n} waited {waited:.1f}s "
+                f"({'new ffmpeg job' if self._job_counter != restarts else 'running job'})"
+            )
 
         return self._final(n) if n in self.done else None
 
@@ -461,6 +476,12 @@ class HLSVodSession:
                 self._publish(src, self._final(idx))
                 self.done.add(idx)
                 self._events[idx].set()
+
+                if len(self.done) == 1:
+                    print(
+                        f"[HLS] first segment ready "
+                        f"{time.monotonic() - self._t0:.1f}s after start"
+                    )
 
             job.next_idx = max(job.next_idx, idx + 1)
 
