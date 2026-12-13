@@ -118,10 +118,15 @@ class Pipeline:
             self._active_pipelines.pop(pid, None)
             print(f"[PIPELINE] removed {pid} from registry")
 
-    async def _cleanup_pipeline(self, pipeline_id):
+    async def _cleanup_pipeline(self, pipeline_id, drain=False):
         """
         Releases every resource a pipeline holds. Each step is isolated so
         one failure doesn't block the rest. Idempotent.
+
+        drain=True (normal completion only): wait for queued uploads to
+        finish before stopping the uploader. Without it, remuxing - which is
+        much faster than your uplink - would end the pipeline and abandon
+        everything still waiting to upload.
         """
 
         pipeline = self._active_pipelines.get(pipeline_id)
@@ -146,7 +151,7 @@ class Pipeline:
         # uploader
         try:
             if pipeline.get("upload_manager"):
-                await pipeline["upload_manager"].stop(pipeline_id)
+                await pipeline["upload_manager"].stop(pipeline_id, drain=drain)
         except Exception as e:
             print(f"[CLEANUP] uploader: {e}")
 
@@ -360,6 +365,11 @@ class Pipeline:
         upload_manager = pipeline["upload_manager"]
         save_path = Path(pipeline["save_path"])
 
+        # direct mode never goes through _run_hls, so nothing else would have
+        # started the uploader (start() is idempotent when both jobs run)
+        if upload_manager:
+            await upload_manager.start(pipeline_id)
+
         pending = {f["index"]: f for f in files}
 
         while pending:
@@ -453,9 +463,13 @@ class Pipeline:
                         t.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
 
-            pipeline["status"] = "completed"
+            # not "completed" yet: uploads may still be draining, and callers
+            # treat "completed" as final (and may stop() us, cutting it short)
+            pipeline["status"] = "finishing"
 
-            await self._cleanup_pipeline(pipeline_id)
+            await self._cleanup_pipeline(pipeline_id, drain=True)
+
+            pipeline["status"] = "completed"
 
         except asyncio.CancelledError:
 
@@ -541,7 +555,7 @@ class Pipeline:
         # same job already running -> hand back the existing one
         existing = self._active_pipelines.get(pipeline_id)
 
-        if existing and existing["status"] in ("starting", "running"):
+        if existing and existing["status"] in ("starting", "running", "finishing"):
             # add_magnet() above bumped the torrent's viewer_count; this call
             # isn't going to own a pipeline, so give that back
             self.torrent_manager.release_torrent(info_hash)
@@ -653,10 +667,10 @@ class Pipeline:
 
         if stream:
             try:
-                info["downloaded_size"] = (
-                    stream.file_path.stat().st_size / 1024 / 1024
-                )
-            except OSError:
+                # NOT file_path.stat().st_size: files are sparse, so that is
+                # always the full size. Count pieces we really have.
+                info["downloaded_size"] = stream.bytes_ready() / 1024 / 1024
+            except Exception:
                 pass
 
         if pipeline["hls_video"]:
@@ -682,6 +696,11 @@ class Pipeline:
 
         if playback:
             info["duration"] = getattr(playback, "total_duration", None)
+
+        upload_manager = pipeline.get("upload_manager")
+
+        if upload_manager:
+            info["upload_stats"] = upload_manager.stats(pipeline_id)
 
         hls = pipeline.get("hls")
 

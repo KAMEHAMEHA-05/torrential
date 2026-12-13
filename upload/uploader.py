@@ -18,6 +18,14 @@ BIFROST_URL = (
     config.config.bifrost.url
 )
 
+# A job gets 3 quick retries per pass; after a failed pass it goes back on the
+# queue (after a cool-down) and gets another pass, up to this many passes.
+MAX_PASSES = 8
+
+RETRY_BACKOFF = 1.0            # seconds, doubles per quick retry
+REQUEUE_COOLDOWN_BASE = 1.0    # cool-down before pass n+1 = base * 2**n ...
+REQUEUE_COOLDOWN_MAX = 30.0    # ... capped here
+
 
 def create_uploader(
 
@@ -40,19 +48,30 @@ def create_uploader(
 
 
 class UploadWorker:
+
     def __init__(self, topic, uploader, concurrency=3):
         self.topic = topic
         self.uploader = uploader
         self._sem = asyncio.Semaphore(concurrency)
         self._stop = False
 
+        # counters (UploadSession.drain() compares these with what was published)
+        self.uploaded = 0
+        self.failed = 0              # gave up for good
+        self.inflight = 0
+        self._requeuing = 0
+
+        self._tasks = set()
+
+    # ------------------------------------------------------------------
+
     async def _do_upload(self, payload):
         # Simple retry with backoff
         max_retries = 3
-        backoff = 1.0
+        backoff = RETRY_BACKOFF
         for attempt in range(1, max_retries + 1):
             try:
-                # uploader.upload_file is async (and now runs boto3 in a thread)
+                # uploader.upload_file is async (and runs boto3 in a thread)
                 result = await self.uploader.upload_file(
                     local_path=payload["path"],
                     object_name=f"{self.topic}/{payload['filename']}"
@@ -62,43 +81,111 @@ class UploadWorker:
             except Exception as e:
                 print(f"[UPLOAD] attempt={attempt} failed for {payload['filename']}: {e}")
                 if attempt == max_retries:
-                    print(f"[UPLOAD] giving up on {payload['filename']}")
+                    print(f"[UPLOAD] pass failed for {payload['filename']}")
                     return False
                 await asyncio.sleep(backoff + random.random() * 0.5)
                 backoff *= 2
 
+    async def _requeue(self, payload):
+        """Put a failed job back on the queue after a cool-down."""
+        try:
+            passes = payload.get("passes", 1)
+
+            if passes >= MAX_PASSES:
+                self.failed += 1
+                print(
+                    f"[UPLOAD] GIVING UP on {payload['filename']} after "
+                    f"{passes} passes - it is MISSING from the bucket"
+                )
+                return
+
+            await asyncio.sleep(
+                min(REQUEUE_COOLDOWN_MAX, REQUEUE_COOLDOWN_BASE * 2 ** passes)
+            )
+
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                await client.post(
+                    f"{BIFROST_URL}/topics/{self.topic}/publish",
+                    json={"payload": {**payload, "passes": passes + 1}}
+                )
+
+            print(f"[UPLOAD] requeued {payload['filename']} (pass {passes + 1})")
+
+        except Exception as e:
+            self.failed += 1
+            print(f"[UPLOAD] could not requeue {payload.get('filename')}: {e}")
+
+        finally:
+            self._requeuing -= 1
+
+    async def _handle(self, payload):
+        try:
+            if await self._do_upload(payload):
+                self.uploaded += 1
+            else:
+                # counted as "still pending" until the requeue resolves
+                self._requeuing += 1
+                asyncio.create_task(self._requeue(payload))
+        finally:
+            self.inflight -= 1
+            self._sem.release()
+
+    # ------------------------------------------------------------------
+
+    async def _poll(self, client):
+        """-> ("job", payload) | ("empty", None) | ("error", None)"""
+        try:
+            resp = await client.post(f"{BIFROST_URL}/topics/{self.topic}/consume")
+        except Exception as e:
+            print("[UPLOAD] error contacting Bifrost consume endpoint:", e)
+            return "error", None
+
+        try:
+            data = resp.json()
+        except Exception as e:
+            print("[UPLOAD] non-JSON response from Bifrost consume:", e, "status:", resp.status_code)
+            return "error", None
+
+        if not data.get("success"):
+            return "empty", None
+
+        return "job", data["message"]["payload"]
+
     async def consume(self):
         async with httpx.AsyncClient(timeout=10.0) as client:
             while not self._stop:
+
+                # take a free upload slot BEFORE taking a job, so at most
+                # `concurrency` uploads run and nothing is consumed that we
+                # can't start
+                await self._sem.acquire()
+
                 try:
-                    resp = await client.post(f"{BIFROST_URL}/topics/{self.topic}/consume")
-                except Exception as e:
-                    print("[UPLOAD] error contacting Bifrost consume endpoint:", e)
-                    # avoid tight retry loop
-                    await asyncio.sleep(1)
+                    kind, payload = await self._poll(client)
+                except BaseException:
+                    self._sem.release()
+                    raise
+
+                if kind != "job":
+                    self._sem.release()
+                    await asyncio.sleep(1 if kind == "error" else 0.5)
                     continue
 
-                # try to parse JSON safely
-                try:
-                    data = resp.json()
-                except Exception as e:
-                    print("[UPLOAD] non-JSON response from Bifrost consume:", e, "status:", resp.status_code)
-                    await asyncio.sleep(1)
-                    continue
-
-                # Check if there was no message
-                if not data.get("success"):
-                    # No message currently — sleep a short while to avoid tight loop
-                    await asyncio.sleep(0.5)
-                    continue
-
-                payload = data["message"]["payload"]
                 print("[UPLOAD JOB]", payload)
 
-                # Limit concurrency for uploads using semaphore
-                async with self._sem:
-                    # run upload (with retries inside _do_upload)
-                    await self._do_upload(payload)
+                self.inflight += 1
+                task = asyncio.create_task(self._handle(payload))
+                self._tasks.add(task)
+                task.add_done_callback(self._tasks.discard)
+
+    async def close(self):
+        """Abandon whatever is still running."""
+        self._stop = True
+
+        for task in list(self._tasks):
+            task.cancel()
+
+        await asyncio.gather(*self._tasks, return_exceptions=True)
 
 
 async def main():
