@@ -95,14 +95,12 @@ async def diagnose(manager, info_hash, session, duration=60):
 # mpv helpers
 #
 
-async def wait_for_hls_playlist(pipeline, media_id, hls_dir):
+async def wait_for_hls_url(pipeline, media_id):
     """
-    Wait until ffmpeg has written a playlist with at least one segment.
-    Returns the path to open (master playlist if there is one), or None if
-    the pipeline ended first.
+    The playlist is complete from the start, so mpv can open it as soon as
+    the session has probed the file (it waits for segments by itself).
+    Returns the URL, or None if the pipeline ended first.
     """
-
-    hls_dir = Path(hls_dir)
 
     while True:
 
@@ -111,22 +109,8 @@ async def wait_for_hls_playlist(pipeline, media_id, hls_dir):
         if not status or status["status"] in TERMINAL:
             return None
 
-        playlists = []
-
-        if hls_dir.exists():
-            for pl in hls_dir.rglob("*.m3u8"):
-                try:
-                    playlists.append((pl, pl.read_text(errors="ignore")))
-                except OSError:
-                    pass
-
-        if any("#EXTINF" in text for _, text in playlists):
-
-            for pl, text in playlists:
-                if "#EXT-X-STREAM-INF" in text:
-                    return pl
-
-            return next(pl for pl, text in playlists if "#EXTINF" in text)
+        if status.get("hls_url"):
+            return status["hls_url"]
 
         await asyncio.sleep(0.5)
 
@@ -163,10 +147,8 @@ async def play_in_mpv(pipeline, media_id, state):
     status = await pipeline.status(media_id)
 
     if status.get("hls_dir"):
-        print("[MPV] waiting for HLS playlist...")
-        target = await wait_for_hls_playlist(
-            pipeline, media_id, status["hls_dir"]
-        )
+        print("[MPV] waiting for the HLS playlist...")
+        target = await wait_for_hls_url(pipeline, media_id)
 
     else:
         print("[MPV] waiting for enough of the video to download...")
@@ -274,6 +256,7 @@ async def main(args):
         if media_id:
             await pipeline.stop(media_id)
 
+        await pipeline.shutdown()
         await torrent_session.stop()
 
 

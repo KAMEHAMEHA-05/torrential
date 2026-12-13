@@ -1,19 +1,16 @@
 import asyncio
 
-from dataclasses import asdict
 from pathlib import Path
 from pprint import pprint
 from typing import Optional
 
 from torrent.session import TorrentSession
 from torrent.manager import TorrentManager
-from torrent.stream import TorrentReadStream
+from torrent.range_source import TorrentRangeSource, list_files
 
 from media.cache import build_torrent_media_id
-from media.resolver import resolve_playback_session
-
-from playback.hls_stream import HLSStreamSession
-from pipeline.producers import byte_stream_producer
+from playback.hls_vod import HLSVodSession
+from playback.media_server import MediaServer
 
 from upload.manager import UploadManager
 
@@ -27,22 +24,7 @@ def _now():
     return asyncio.get_running_loop().time()
 
 
-def _list_torrent_files(handle):
-    """
-    Every file in the torrent as {"index", "path", "size"}.
-    `path` is relative to the save path.
-    """
-
-    files = handle.torrent_file().files()
-
-    return [
-        {
-            "index": i,
-            "path": files.file_path(i),
-            "size": files.file_size(i),
-        }
-        for i in range(files.num_files())
-    ]
+_list_torrent_files = list_files      # {index, path, size, offset}
 
 
 async def monitor_download(stream):
@@ -109,6 +91,12 @@ class Pipeline:
         self.cleanup_retention_seconds = cleanup_retention_seconds
 
         self._active_pipelines = {}
+
+        # one local HTTP server shared by every HLS session
+        self._media_server = None
+
+        # (info_hash, file index) -> TorrentRangeSource, for /file/... requests
+        self._file_sources = {}
 
     # ------------------------------------------------------------------
     # registry housekeeping
@@ -254,8 +242,67 @@ class Pipeline:
     # the two jobs a pipeline can run
     # ------------------------------------------------------------------
 
+    async def _get_media_server(self):
+        if self._media_server is None:
+            self._media_server = MediaServer(files=self)
+
+        await self._media_server.start()
+        return self._media_server
+
+    # ---- used by MediaServer's /file/... endpoints -------------------
+
+    def _save_path_for(self, info_hash):
+        for p in self._active_pipelines.values():
+            if p["info_hash"] == info_hash:
+                return p["save_path"]
+        return SAVE_PATH
+
+    async def list_files(self, info_hash):
+        """Files of an active torrent, or None if it isn't one."""
+        handle = self.torrent_manager.get_handle(info_hash)
+
+        if handle is None or not handle.status().has_metadata:
+            return None
+
+        return list_files(handle)
+
+    async def open_file(self, info_hash, index):
+        """A range source for any file in an active torrent, or None."""
+        key = (info_hash, index)
+
+        if key in self._file_sources:
+            return self._file_sources[key]
+
+        listing = await self.list_files(info_hash)
+
+        if listing is None or not 0 <= index < len(listing):
+            return None
+
+        source = TorrentRangeSource(
+            self.torrent_manager.get_handle(info_hash),
+            listing[index],
+            self._save_path_for(info_hash),
+        )
+        self._file_sources[key] = source
+        return source
+
+    async def shutdown(self):
+        """Call once when the whole app exits."""
+        for source in self._file_sources.values():
+            await source.stop()
+        self._file_sources.clear()
+
+        if self._media_server:
+            await self._media_server.stop()
+            self._media_server = None
+
     async def _run_hls(self, pipeline_id, handle, video):
-        """Stream one video through ffmpeg -> HLS (optionally uploading)."""
+        """
+        Serve one video as a complete HLS VOD playlist (playback/hls_vod.py).
+
+        Segments are produced on demand as the player asks for them, and in
+        the background otherwise; this returns once every segment exists.
+        """
 
         pipeline = self._active_pipelines[pipeline_id]
         upload_manager = pipeline["upload_manager"]
@@ -263,72 +310,45 @@ class Pipeline:
         print("\nSelected video:\n")
         pprint(video)
 
-        stream = TorrentReadStream(
-            handle=handle,
-            torrent_file=video,
-            save_path=pipeline["save_path"],
-            buffer_window=256,
-        )
-        pipeline["stream"] = stream
+        source = TorrentRangeSource(handle, video, pipeline["save_path"])
+        pipeline["stream"] = source          # _cleanup_pipeline calls .stop()
 
-        print("\nStarting stream...")
-        await stream.start()
-        await stream.bootstrap()
+        server = await self._get_media_server()
 
-        print("\nResolving playback session...\n")
-        playback = await resolve_playback_session(
-            media_id=pipeline_id,
-            session_id="test_session",
-            read_stream=stream,
-        )
-        pipeline["playback"] = playback
-
-        print("\nPlayback Session:\n")
-        pprint(asdict(playback))
-
-        # probing consumed some bytes, start from the top again
-        await stream.seek(0)
-
-        byte_queue = asyncio.Queue(maxsize=1024)
-
-        # torrent media id doubles as session id
-        playback.session_id = pipeline_id
-
-        print("\nStarting HLS engine...\n")
-        hls = HLSStreamSession(
-            playback_session=playback,
-            byte_queue=byte_queue,
+        hls = HLSVodSession(
+            session_id=pipeline_id,
+            source=source,
+            server=server,
         )
         pipeline["hls"] = hls
+
         await hls.start()
 
+        print(f"\nHLS playlist: {hls.master_url}")
+        print(f"HLS output directory: /tmp/hls/{pipeline_id}\n")
+
         if upload_manager:
-            # watches the HLS output dir and ships segments
+            # watches /tmp/hls/<id>; segments only appear there once complete
             await upload_manager.start(pipeline_id)
-
-        print(f"\nHLS output directory:\n/tmp/hls/{pipeline_id}\n")
-
-        print("\nStarting byte producer...\n")
-        pipeline["producer_task"] = asyncio.create_task(
-            byte_stream_producer(stream, byte_queue)
-        )
-        pipeline["monitor_task"] = asyncio.create_task(
-            monitor_download(stream)
-        )
 
         while hls.active:
 
             s = handle.status()
+            done, total = hls.progress
 
             print(
                 f"[Torrent] {s.progress * 100:.2f}% "
                 f"peers={s.num_peers} "
-                f"download={s.download_rate / 1024 / 1024:.2f} MB/s"
+                f"download={s.download_rate / 1024 / 1024:.2f} MB/s | "
+                f"[HLS] segments {done}/{total}"
             )
 
             await asyncio.sleep(2)
 
-        print("\nHLS session ended\n")
+        if hls.error:
+            raise RuntimeError(hls.error)
+
+        print("\nAll HLS segments produced\n")
 
     async def _run_files(self, pipeline_id, handle, files):
         """
@@ -522,6 +542,9 @@ class Pipeline:
         existing = self._active_pipelines.get(pipeline_id)
 
         if existing and existing["status"] in ("starting", "running"):
+            # add_magnet() above bumped the torrent's viewer_count; this call
+            # isn't going to own a pipeline, so give that back
+            self.torrent_manager.release_torrent(info_hash)
             return pipeline_id
 
         if hls_video:
@@ -664,6 +687,10 @@ class Pipeline:
 
         if hls:
             info["hls_active"] = hls.active
+
+            if hls.plan:
+                info["hls_url"] = hls.master_url
+                info["hls_progress"] = hls.progress
 
         return info
 
