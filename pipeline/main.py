@@ -625,6 +625,29 @@ class Pipeline:
 
         return True
 
+    def hint(self, pipeline_id, segment):
+        """
+        "A viewer wants HLS segment N". For playback served elsewhere (a
+        Worker in front of R2) the segment scheduler never sees requests, so
+        the API relays them here. True if that pipeline has an HLS session.
+        """
+        pipeline = self._active_pipelines.get(pipeline_id)
+        hls = pipeline.get("hls") if pipeline else None
+
+        if hls is None or hls.plan is None:
+            return False
+
+        hls.hint(segment)
+        return True
+
+    async def stop_all(self):
+        """Stop every pipeline (app shutdown)."""
+        for pipeline_id in list(self._active_pipelines):
+            try:
+                await self.stop(pipeline_id)
+            except Exception as e:
+                print(f"[PIPELINE] stop_all: {pipeline_id}: {e}")
+
     async def status(self, pipeline_id):
         """Status dict for a pipeline, or None if not found."""
 
